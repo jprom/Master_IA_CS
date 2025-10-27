@@ -2,7 +2,7 @@
       - repo: local
         hooks:
           - id: my-precommit-script
-            name: Run My Python Script
+            name: Run My Pre-commit Script
             entry: python3 -m precommit # or python3 path/to/your_script.py
             language: system # or python, if you want pre-commit to manage a virtual environment
-            pass_filenames: false # or true, if your script needs file paths as arguments
+            pass_filenames: true # or true, if your script needs file paths as arguments
