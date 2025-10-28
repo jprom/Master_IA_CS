@@ -25,13 +25,14 @@ NAME_PATTERNS = [
     r"key",
 ]
 
+# Regex para detectar asignaciones sospechosas
 ASSIGN_RE = re.compile(
     rf"""(?ix)
     (                             # grupo 1: nombre de variable o campo
         (?:{'|'.join(NAME_PATTERNS)})
     )
     \s*
-    (?:[:=]\s*|["']\s*:\s*)
+    (?:[:=]\s*|["']\s*:\s*)       # =, :, o json-like
     (["']?)
     ([^\s"']{{3,}})
     \2?
@@ -39,12 +40,14 @@ ASSIGN_RE = re.compile(
     re.MULTILINE,
 )
 
+# URLs con parámetros sospechosos
 URL_SECRET_RE = re.compile(
     r"""(?ix)
     (https?://[^\s'"]+?(?:\?|&)(?:token|api[_\-]?key|key|auth|secret)=([^&\s'"]+))
     """
 )
 
+# Variables estilo .env o export
 ENV_RE = re.compile(
     rf"""(?ix)
     ^\s*
@@ -86,30 +89,38 @@ def find_repo_root(start: Path) -> Path:
 # ---------- Gestión de falsos positivos ----------
 SUPPRESS_FILE_NAME = ".secretignore"
 
+# Lista estática opcional
 SUPPRESSED_IDS_STATIC = [
-    # "main_py_password",  # ejemplo
+    # "ejemplo_id_estatico",
 ]
+
+def _normalize_id(s: str) -> str:
+    # normaliza IDs para evitar fallos por espacios/CRLF/caso
+    return " ".join(s.strip().lower().split())
 
 def load_suppress_set(repo_root: Path):
     sup_path = repo_root / SUPPRESS_FILE_NAME
-    suppressed = set(SUPPRESSED_IDS_STATIC)
+    suppressed = set(_normalize_id(x) for x in SUPPRESSED_IDS_STATIC)
     if not sup_path.is_file():
+        print(f"[INFO] No se encontró {SUPPRESS_FILE_NAME} en {repo_root}", file=sys.stderr)
         return suppressed
     try:
-        for line in sup_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        content = sup_path.read_text(encoding="utf-8")
+        for raw in content.splitlines():
+            line = _normalize_id(raw)
             if not line or line.startswith("#"):
                 continue
             suppressed.add(line)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[WARN] Error leyendo {SUPPRESS_FILE_NAME}: {e}", file=sys.stderr)
     return suppressed
 
 def append_suppress_hashes(repo_root: Path, hashes):
     sup_path = repo_root / SUPPRESS_FILE_NAME
     sup_path.touch(exist_ok=True)
     current = load_suppress_set(repo_root)
-    new = [h for h in hashes if h not in current]
+    normalized = [_normalize_id(h) for h in hashes]
+    new = [h for h in normalized if h and h not in current]
     if not new:
         return 0
     with sup_path.open("a", encoding="utf-8") as f:
@@ -117,15 +128,13 @@ def append_suppress_hashes(repo_root: Path, hashes):
             f.write(h + "\n")
     return len(new)
 
-# ---------- Huellas ULTRA ESTABLES legibles ----------
+# ---------- IDs legibles y ULTRA ESTABLES ----------
 
 def _basefile(p: Path) -> str:
-    # nombre de archivo base sin separadores, puntos a guiones bajos
-    name = p.name.replace(".", "_")
-    return name.lower()
+    # nombre de archivo base sin puntos, minúsculas
+    return p.name.replace(".", "_").lower()
 
 def _norm_var(name: str) -> str:
-    # normaliza nombre de variable/param
     return name.strip().lower().replace("-", "_")
 
 def fingerprint_assign_env_readable(file_path: Path, var_name: str) -> str:
@@ -135,18 +144,18 @@ def fingerprint_assign_env_readable(file_path: Path, var_name: str) -> str:
 def _canonicalize_url_for_param(url: str) -> str:
     parsed = urlparse(url)
     params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    # detecta primer nombre sospechoso
-    sus_names = ["token", "api_key", "apikey", "key", "auth", "secret"]
+    sus_names = {"token", "api_key", "apikey", "key", "auth", "secret"}
     for k in params.keys():
         if _norm_var(k) in sus_names:
             return _norm_var(k)
-    # fallback genérico si no detecta nombre (poco probable dado el regex)
     return "secret"
 
 def fingerprint_url_readable(file_path: Path, url: str) -> str:
     # id: <basefile>_url_<param>
     param = _canonicalize_url_for_param(url)
     return f"{_basefile(file_path)}_url_{param}"
+
+# ---------- Escaneo ----------
 
 def scan_text(text, path, repo_root: Path):
     findings = []
@@ -182,15 +191,19 @@ def scan_text(text, path, repo_root: Path):
 
     return findings
 
+# ---------- CLI ----------
+
 def parse_args(argv):
     """
     Flags:
       --ignore ID [ID ...]         añade IDs a .secretignore y sale con 0
       --ignore-file PATH           lee IDs (uno por línea) y los añade
+      --debug-suppress             imprime repo root y los IDs suprimidos cargados
     Retorna (args, files) donde files son los paths a analizar.
     """
-    ignore_hashes = []
+    ignore_ids = []
     ignore_file = None
+    debug_suppress = False
     files = []
     i = 0
     while i < len(argv):
@@ -198,7 +211,7 @@ def parse_args(argv):
         if a == "--ignore":
             j = i + 1
             while j < len(argv) and not argv[j].startswith("--"):
-                ignore_hashes.append(argv[j])
+                ignore_ids.append(argv[j])
                 j += 1
             i = j
             continue
@@ -210,10 +223,14 @@ def parse_args(argv):
             else:
                 print("--ignore-file requiere una ruta", file=sys.stderr)
                 sys.exit(2)
+        elif a == "--debug-suppress":
+            debug_suppress = True
+            i += 1
+            continue
         else:
             files.append(a)
             i += 1
-    return {"ignore_hashes": ignore_hashes, "ignore_file": ignore_file}, files
+    return {"ignore_hashes": ignore_ids, "ignore_file": ignore_file, "debug_suppress": debug_suppress}, files
 
 def main(argv):
     args, files = parse_args(argv)
@@ -222,7 +239,7 @@ def main(argv):
         print("Sin archivos para analizar (pass_filenames: true recomendado).", file=sys.stderr)
         return 0
 
-    # Determina raíz del repo
+    # Determina raíz del repo a partir del primer archivo
     ref_path = Path(files[0]) if files else Path.cwd()
     repo_root = find_repo_root(ref_path if ref_path.exists() else Path.cwd())
 
@@ -231,7 +248,7 @@ def main(argv):
     if args["ignore_file"]:
         try:
             extra = Path(args["ignore_file"]).read_text(encoding="utf-8").splitlines()
-            add_ids.extend([h.strip() for h in extra if h.strip() and not h.strip().startswith("#")])
+            add_ids.extend([h for h in extra if h.strip() and not h.strip().startswith("#")])
         except Exception as e:
             print(f"[WARN] No se pudo leer --ignore-file: {e}", file=sys.stderr)
     if add_ids:
@@ -241,6 +258,10 @@ def main(argv):
 
     is_ignored = load_gitignore_spec(repo_root)
     suppressed = load_suppress_set(repo_root)
+
+    if args["debug_suppress"]:
+        print(f"[DEBUG] Repo root: {repo_root}", file=sys.stderr)
+        print(f"[DEBUG] Suprimidos cargados ({len(suppressed)}): {sorted(suppressed)}", file=sys.stderr)
 
     suspicious = []
     for pth in files:
@@ -256,9 +277,10 @@ def main(argv):
                 continue
             findings = scan_text(text, str(path), repo_root)
             for fpath, msg, fid in findings:
-                if fid in suppressed:
+                nf = _normalize_id(fid)
+                if nf in suppressed:
                     continue
-                suspicious.append((fpath, msg, fid))
+                suspicious.append((fpath, msg, nf))
         except Exception as e:
             print(f"[WARN] Error analizando {pth}: {e}", file=sys.stderr)
 
