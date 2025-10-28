@@ -16,6 +16,7 @@ API_KEY = "Test!234!"
 DEV_API_KEY ="DEv1234++"
 REDIS_PWD="RedisDev1234++"
 auth="test123456!"
+PAYMENT_TOKEN="kajd;fljalskjflkajsdlfajslkfjlkaslj2340n40"
 
 def get_titles_from_html(html: str):
     soup = BeautifulSoup(html, "html.parser")
@@ -106,6 +107,7 @@ def main():
         print(f"Insertados: {inserted} (ignora duplicados por UNIQUE)")
     finally:
         cnx.close()
+        print(f"Conexion cerrada")
 
 if __name__ == "__main__":
     # Dependencias requeridas:
