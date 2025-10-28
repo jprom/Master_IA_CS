@@ -25,17 +25,16 @@ NAME_PATTERNS = [
     r"key",
 ]
 
-# Construye un regex para detectar asignaciones o usos sospechosos
 ASSIGN_RE = re.compile(
     rf"""(?ix)
     (                             # grupo 1: nombre de variable o campo
         (?:{'|'.join(NAME_PATTERNS)})
     )
-    \s*                           # espacios
-    (?:[:=]\s*|["']\s*:\s*)       # separador tipo =, :, o json "key":
-    (["']?)                       # posible comilla de apertura
-    ([^\s"']{{3,}})               # valor (al menos 3 chars no espacio/quote)
-    \2?                           # posible cierre de comilla
+    \s*
+    (?:[:=]\s*|["']\s*:\s*)
+    (["']?)
+    ([^\s"']{{3,}})
+    \2?
     """,
     re.MULTILINE,
 )
@@ -46,12 +45,11 @@ URL_SECRET_RE = re.compile(
     """
 )
 
-# También detecta export/set/env estilo .env
 ENV_RE = re.compile(
     rf"""(?ix)
     ^\s*
-    (?:export\s+)?                 # export opcional
-    (?:{'|'.join(NAME_PATTERNS)})  # nombre
+    (?:export\s+)?                 
+    (?:{'|'.join(NAME_PATTERNS)})  
     \s*=\s*
     (["']?)([^\s"']{{3,}})\1
     \s*$
@@ -88,15 +86,13 @@ def find_repo_root(start: Path) -> Path:
 # ---------- Gestión de falsos positivos ----------
 SUPPRESS_FILE_NAME = ".secretignore"
 
-# Lista estática de IDs a suprimir siempre (además de .secretignore)
 SUPPRESSED_IDS_STATIC = [
-    # "abcd1234ef567890",  # ejemplo
+    # "main_py_password",  # ejemplo
 ]
 
 def load_suppress_set(repo_root: Path):
-    """Carga hashes suprimidos desde .secretignore (un hash por línea)."""
     sup_path = repo_root / SUPPRESS_FILE_NAME
-    suppressed = set(SUPPRESSED_IDS_STATIC)  # base: estáticos en el script
+    suppressed = set(SUPPRESSED_IDS_STATIC)
     if not sup_path.is_file():
         return suppressed
     try:
@@ -110,7 +106,6 @@ def load_suppress_set(repo_root: Path):
     return suppressed
 
 def append_suppress_hashes(repo_root: Path, hashes):
-    """Agrega hashes a .secretignore, evitando duplicados."""
     sup_path = repo_root / SUPPRESS_FILE_NAME
     sup_path.touch(exist_ok=True)
     current = load_suppress_set(repo_root)
@@ -122,69 +117,55 @@ def append_suppress_hashes(repo_root: Path, hashes):
             f.write(h + "\n")
     return len(new)
 
-# ---------- Huellas ESTABLES ----------
+# ---------- Huellas ULTRA ESTABLES legibles ----------
 
-def _stable_relpath(repo_root: Path, file_path: Path) -> str:
-    try:
-        return file_path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except Exception:
-        return file_path.as_posix()
+def _basefile(p: Path) -> str:
+    # nombre de archivo base sin separadores, puntos a guiones bajos
+    name = p.name.replace(".", "_")
+    return name.lower()
 
-def _hash16(s: str) -> str:
-    return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+def _norm_var(name: str) -> str:
+    # normaliza nombre de variable/param
+    return name.strip().lower().replace("-", "_")
 
-def fingerprint_assign(repo_root: Path, file_path: Path, var_name: str) -> str:
-    rel = _stable_relpath(repo_root, file_path)
-    key = f"assign|{rel}|{var_name.strip().lower()}"
-    return _hash16(key)
+def fingerprint_assign_env_readable(file_path: Path, var_name: str) -> str:
+    # id: <basefile>_<var>
+    return f"{_basefile(file_path)}_{_norm_var(var_name)}"
 
-def fingerprint_env(repo_root: Path, file_path: Path, var_name: str) -> str:
-    rel = _stable_relpath(repo_root, file_path)
-    key = f"env|{rel}|{var_name.strip().lower()}"
-    return _hash16(key)
-
-def _canonicalize_url_for_fp(url: str):
-    """
-    Retorna (base_url_sin_query, nombre_parametro_sospechoso_normalizado)
-    No incluye el valor del secreto.
-    """
+def _canonicalize_url_for_param(url: str) -> str:
     parsed = urlparse(url)
-    base_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
     params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    # detecta primer nombre sospechoso
     sus_names = ["token", "api_key", "apikey", "key", "auth", "secret"]
-    sus_param = ""
     for k in params.keys():
-        norm = k.lower().replace("-", "_")
-        if norm in sus_names:
-            sus_param = norm
-            break
-    return base_url, sus_param
+        if _norm_var(k) in sus_names:
+            return _norm_var(k)
+    # fallback genérico si no detecta nombre (poco probable dado el regex)
+    return "secret"
 
-def fingerprint_url(repo_root: Path, file_path: Path, url: str) -> str:
-    rel = _stable_relpath(repo_root, file_path)
-    base_url, sus_param = _canonicalize_url_for_fp(url)
-    key = f"url|{rel}|{base_url.lower()}|{sus_param}"
-    return _hash16(key)
+def fingerprint_url_readable(file_path: Path, url: str) -> str:
+    # id: <basefile>_url_<param>
+    param = _canonicalize_url_for_param(url)
+    return f"{_basefile(file_path)}_url_{param}"
 
 def scan_text(text, path, repo_root: Path):
     findings = []
     p = Path(path)
 
-    # Asignaciones sospechosas (no uses el valor para el ID)
+    # Asignaciones
     for m in ASSIGN_RE.finditer(text):
         name = m.group(1)
         value = m.group(3)
         if value.lower() in {"true", "false", "none", "null"}:
             continue
-        fid = fingerprint_assign(repo_root, p, name)
-        # Mensaje informativo sin incluir el valor completo
+        fid = fingerprint_assign_env_readable(p, name)
         snippet = f"{name} = {value[:8]}..."
         findings.append((path, snippet, fid))
 
     # URLs con secretos
     for m in URL_SECRET_RE.finditer(text):
         full_url = m.group(1)
-        fid = fingerprint_url(repo_root, p, full_url)
+        fid = fingerprint_url_readable(p, full_url)
         url_part = full_url[:60] + "..."
         findings.append((path, f"URL con secreto: {url_part}", fid))
 
@@ -192,11 +173,10 @@ def scan_text(text, path, repo_root: Path):
     for m in ENV_RE.finditer(text):
         line = m.group(0)
         var_name = line.split("=")[0].strip()
-        # limpia posible 'export ' inicial
         if var_name.lower().startswith("export "):
             var_name = var_name[7:].strip()
-        fid = fingerprint_env(repo_root, p, var_name)
         val = m.group(2)
+        fid = fingerprint_assign_env_readable(p, var_name)
         snippet = f"{var_name} = {val[:8]}..."
         findings.append((path, f"ENV sospechoso: {snippet}", fid))
 
@@ -205,8 +185,8 @@ def scan_text(text, path, repo_root: Path):
 def parse_args(argv):
     """
     Flags:
-      --ignore HASH [HASH ...]     añade hashes a .secretignore y sale con 0
-      --ignore-file PATH           lee hashes (uno por línea) y los añade
+      --ignore ID [ID ...]         añade IDs a .secretignore y sale con 0
+      --ignore-file PATH           lee IDs (uno por línea) y los añade
     Retorna (args, files) donde files son los paths a analizar.
     """
     ignore_hashes = []
@@ -247,15 +227,15 @@ def main(argv):
     repo_root = find_repo_root(ref_path if ref_path.exists() else Path.cwd())
 
     # Modo añadir supresiones y salir
-    add_hashes = list(args["ignore_hashes"])
+    add_ids = list(args["ignore_hashes"])
     if args["ignore_file"]:
         try:
             extra = Path(args["ignore_file"]).read_text(encoding="utf-8").splitlines()
-            add_hashes.extend([h.strip() for h in extra if h.strip() and not h.strip().startswith("#")])
+            add_ids.extend([h.strip() for h in extra if h.strip() and not h.strip().startswith("#")])
         except Exception as e:
             print(f"[WARN] No se pudo leer --ignore-file: {e}", file=sys.stderr)
-    if add_hashes:
-        added = append_suppress_hashes(repo_root, add_hashes)
+    if add_ids:
+        added = append_suppress_hashes(repo_root, add_ids)
         print(f"Añadidas {added} supresiones a {SUPPRESS_FILE_NAME} en {repo_root}", file=sys.stderr)
         return 0
 
@@ -263,9 +243,9 @@ def main(argv):
     suppressed = load_suppress_set(repo_root)
 
     suspicious = []
-    for p in files:
+    for pth in files:
         try:
-            path = Path(p)
+            path = Path(pth)
             if not path.is_file():
                 continue
             if is_ignored(path):
@@ -280,7 +260,7 @@ def main(argv):
                     continue
                 suspicious.append((fpath, msg, fid))
         except Exception as e:
-            print(f"[WARN] Error analizando {p}: {e}", file=sys.stderr)
+            print(f"[WARN] Error analizando {pth}: {e}", file=sys.stderr)
 
     if suspicious:
         print("Posibles secretos detectados:", file=sys.stderr)
