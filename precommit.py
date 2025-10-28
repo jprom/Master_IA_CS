@@ -2,6 +2,7 @@ import re
 import sys
 import hashlib
 from pathlib import Path
+from urllib.parse import urlparse, parse_qsl, urlunparse
 
 try:
     import pathspec
@@ -88,7 +89,6 @@ def find_repo_root(start: Path) -> Path:
 SUPPRESS_FILE_NAME = ".secretignore"
 
 # Lista estática de IDs a suprimir siempre (además de .secretignore)
-# Puedes rellenar esta lista con IDs conocidos que el equipo acordó ignorar.
 SUPPRESSED_IDS_STATIC = [
     # "abcd1234ef567890",  # ejemplo
 ]
@@ -122,45 +122,82 @@ def append_suppress_hashes(repo_root: Path, hashes):
             f.write(h + "\n")
     return len(new)
 
-def finding_fingerprint(kind: str, repo_root: Path, file_path: Path, snippet: str) -> str:
-    """
-    Crea una huella estable por hallazgo.
-    Componentes:
-      - tipo (assign/url/env)
-      - ruta relativa al repo (posix)
-      - snippet normalizado (minúsculas, colapsa espacios)
-    """
+# ---------- Huellas ESTABLES ----------
+
+def _stable_relpath(repo_root: Path, file_path: Path) -> str:
     try:
-        rel = file_path.resolve().relative_to(repo_root.resolve()).as_posix()
+        return file_path.resolve().relative_to(repo_root.resolve()).as_posix()
     except Exception:
-        rel = file_path.as_posix()
-    norm_snippet = " ".join(snippet.strip().lower().split())
-    data = f"{kind}|{rel}|{norm_snippet}".encode("utf-8", errors="ignore")
-    return hashlib.sha256(data).hexdigest()[:16]
+        return file_path.as_posix()
+
+def _hash16(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+def fingerprint_assign(repo_root: Path, file_path: Path, var_name: str) -> str:
+    rel = _stable_relpath(repo_root, file_path)
+    key = f"assign|{rel}|{var_name.strip().lower()}"
+    return _hash16(key)
+
+def fingerprint_env(repo_root: Path, file_path: Path, var_name: str) -> str:
+    rel = _stable_relpath(repo_root, file_path)
+    key = f"env|{rel}|{var_name.strip().lower()}"
+    return _hash16(key)
+
+def _canonicalize_url_for_fp(url: str):
+    """
+    Retorna (base_url_sin_query, nombre_parametro_sospechoso_normalizado)
+    No incluye el valor del secreto.
+    """
+    parsed = urlparse(url)
+    base_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    sus_names = ["token", "api_key", "apikey", "key", "auth", "secret"]
+    sus_param = ""
+    for k in params.keys():
+        norm = k.lower().replace("-", "_")
+        if norm in sus_names:
+            sus_param = norm
+            break
+    return base_url, sus_param
+
+def fingerprint_url(repo_root: Path, file_path: Path, url: str) -> str:
+    rel = _stable_relpath(repo_root, file_path)
+    base_url, sus_param = _canonicalize_url_for_fp(url)
+    key = f"url|{rel}|{base_url.lower()}|{sus_param}"
+    return _hash16(key)
 
 def scan_text(text, path, repo_root: Path):
     findings = []
     p = Path(path)
 
+    # Asignaciones sospechosas (no uses el valor para el ID)
     for m in ASSIGN_RE.finditer(text):
         name = m.group(1)
         value = m.group(3)
         if value.lower() in {"true", "false", "none", "null"}:
             continue
+        fid = fingerprint_assign(repo_root, p, name)
+        # Mensaje informativo sin incluir el valor completo
         snippet = f"{name} = {value[:8]}..."
-        fid = finding_fingerprint("assign", repo_root, p, snippet)
         findings.append((path, snippet, fid))
 
+    # URLs con secretos
     for m in URL_SECRET_RE.finditer(text):
-        url_part = m.group(1)[:60] + "..."
-        fid = finding_fingerprint("url", repo_root, p, url_part)
+        full_url = m.group(1)
+        fid = fingerprint_url(repo_root, p, full_url)
+        url_part = full_url[:60] + "..."
         findings.append((path, f"URL con secreto: {url_part}", fid))
 
+    # Variables de entorno estilo .env
     for m in ENV_RE.finditer(text):
-        name = m.group(0).split("=")[0].strip()
+        line = m.group(0)
+        var_name = line.split("=")[0].strip()
+        # limpia posible 'export ' inicial
+        if var_name.lower().startswith("export "):
+            var_name = var_name[7:].strip()
+        fid = fingerprint_env(repo_root, p, var_name)
         val = m.group(2)
-        snippet = f"{name} = {val[:8]}..."
-        fid = finding_fingerprint("env", repo_root, p, snippet)
+        snippet = f"{var_name} = {val[:8]}..."
         findings.append((path, f"ENV sospechoso: {snippet}", fid))
 
     return findings

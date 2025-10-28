@@ -12,6 +12,7 @@ DB_USER = "tu_usuario"
 DB_PASSWORD = "tu_password"
 DB_NAME = "scraping_db"
 DB_TABLE = "titulos"
+API_KEY = "Test!234!"
 
 def get_titles_from_html(html: str):
     soup = BeautifulSoup(html, "html.parser")
