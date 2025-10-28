@@ -15,6 +15,7 @@ DB_TABLE = "titulos"
 API_KEY = "Test!234!"
 DEV_API_KEY ="DEv1234++"
 REDIS_PWD="RedisDev1234++"
+auth="test123456!"
 
 def get_titles_from_html(html: str):
     soup = BeautifulSoup(html, "html.parser")

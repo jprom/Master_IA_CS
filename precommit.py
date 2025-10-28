@@ -85,6 +85,16 @@ def _canonicalize_url_for_param(url: str) -> str:
 def fingerprint_url_readable(file_path: Path, url: str) -> str:
     return f"{_basefile(file_path)}_url_{_canonicalize_url_for_param(url)}"
 
+def looks_like_env_file(file_path: Path) -> bool:
+    # Consideramos archivos .env, .env.*, y sin extensión con 'env' en el nombre.
+    name = file_path.name.lower()
+    return (
+        name.startswith(".env")
+        or name.endswith(".env")
+        or ".env" in name
+        or (file_path.suffix == "" and "env" in name)
+    )
+
 def find_repo_root(start: Path) -> Path:
     cur = start.resolve()
     for parent in [cur] + list(cur.parents):
@@ -150,7 +160,7 @@ def append_suppress_ids(repo_root: Path, ids):
     return len(new)
 
 # -------- Escaneo --------
-def scan_text(text: str, file_path: Path):
+def scan_text(text: str, file_path: Path, restrict_env_to_env_files: bool = True):
     findings = []
 
     # Asignaciones sospechosas
@@ -168,15 +178,16 @@ def scan_text(text: str, file_path: Path):
         fid = fingerprint_url_readable(file_path, full_url)
         findings.append((str(file_path), f"URL con secreto: {full_url[:60]}...", fid))
 
-    # Variables estilo .env
-    for m in ENV_RE.finditer(text):
-        line = m.group(0)
-        var_name = line.split("=")[0].strip()
-        if var_name.lower().startswith("export "):
-            var_name = var_name[7:].strip()
-        val = m.group(2)
-        fid = fingerprint_assign_env_readable(file_path, var_name)
-        findings.append((str(file_path), f"ENV sospechoso: {var_name} = {val[:8]}...", fid))
+    # Variables estilo .env (opcionalmente solo en archivos que parecen .env)
+    if not restrict_env_to_env_files or looks_like_env_file(file_path):
+        for m in ENV_RE.finditer(text):
+            line = m.group(0)
+            var_name = line.split("=")[0].strip()
+            if var_name.lower().startswith("export "):
+                var_name = var_name[7:].strip()
+            val = m.group(2)
+            fid = fingerprint_assign_env_readable(file_path, var_name)
+            findings.append((str(file_path), f"ENV sospechoso: {var_name} = {val[:8]}...", fid))
 
     return findings
 
@@ -187,11 +198,13 @@ def parse_args(argv):
       --ignore ID [ID ...]         añade IDs a .secretignore y termina
       --ignore-file PATH           añade IDs desde archivo (uno por línea)
       --debug                      modo depuración: imprime root, suppress y filtrado
+      --env-in-all-files           aplica detección ENV también en archivos de código (no solo .env)
     Retorna (args, files)
     """
     ignore_ids = []
     ignore_file = None
     debug = False
+    env_in_all_files = False
     files = []
     i = 0
     while i < len(argv):
@@ -212,10 +225,18 @@ def parse_args(argv):
         elif a == "--debug":
             debug = True
             i += 1
+        elif a == "--env-in-all-files":
+            env_in_all_files = True
+            i += 1
         else:
             files.append(a)
             i += 1
-    return {"ignore_ids": ignore_ids, "ignore_file": ignore_file, "debug": debug}, files
+    return {
+        "ignore_ids": ignore_ids,
+        "ignore_file": ignore_file,
+        "debug": debug,
+        "env_in_all_files": env_in_all_files,
+    }, files
 
 def main(argv):
     args, files = parse_args(argv)
@@ -263,7 +284,6 @@ def main(argv):
             try:
                 rel = path.resolve().relative_to(repo_root.resolve())
             except Exception:
-                # Si no se puede relativizar (fuera del repo), no escanear
                 if args["debug"]:
                     print(f"[DEBUG] Saltando archivo fuera del repo: {path}", file=sys.stderr)
                 continue
@@ -279,14 +299,22 @@ def main(argv):
                     print(f"[DEBUG] No se pudo leer {path}: {e}", file=sys.stderr)
                 continue
 
-            findings = scan_text(text, path)
+            findings = scan_text(text, path, restrict_env_to_env_files=not args["env_in_all_files"])
+
+            # Evitar duplicados de ID en un mismo archivo
+            seen_ids = set()
+
             for fpath, msg, fid in findings:
                 nf = _normalize_id(fid)
                 if nf in suppressed:
-                    # Respetar falsos positivos suprimidos
                     if args["debug"]:
-                        print(f"[DEBUG] Suprimido: {nf} ({fpath})", file=sys.stderr)
+                        print(f"[DEBUG] Suprimido (por .secretignore): {nf} ({fpath})", file=sys.stderr)
                     continue
+                if nf in seen_ids:
+                    if args["debug"]:
+                        print(f"[DEBUG] Duplicado suprimido (mismo ID): {nf} ({fpath})", file=sys.stderr)
+                    continue
+                seen_ids.add(nf)
                 suspicious.append((fpath, msg, nf))
         except Exception as e:
             print(f"[WARN] Error analizando {pth}: {e}", file=sys.stderr)
